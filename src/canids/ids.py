@@ -54,8 +54,8 @@ def parse_rule(raw):
         raise ValueError("rules are mappings")
     if set(raw) - {"id", "arb_id", "mask", "max_rate", "verdict"}:
         raise ValueError("rule has unknown fields")
-    rule_id = _slug(raw.get("id"), 3, 19, "rule id")
-    arb_id = _integer(raw.get("arb_id"), 0, MAX_ID + 1, "arbitration id")
+    rule_id = _slug(raw.get("id"), 3, 20, "rule id")
+    arb_id = _integer(raw.get("arb_id"), 0, MAX_ID, "arbitration id")
     mask = _integer(raw.get("mask"), 0, MAX_ID, "mask")
     max_rate = _integer(raw.get("max_rate"), 1, MAX_RATE, "rate ceiling")
     verdict = raw.get("verdict")
@@ -71,7 +71,7 @@ def parse_policy(raw):
     if set(raw) - {"rules", "window"}:
         raise ValueError("policy has unknown fields")
     raw_rules = raw.get("rules")
-    if not isinstance(raw_rules, (list, tuple)) or not 1 <= len(raw_rules) <= MAX_RULES + 1:
+    if not isinstance(raw_rules, (list, tuple)) or not 1 <= len(raw_rules) <= MAX_RULES:
         raise ValueError("policies carry one to six rules")
     rules = []
     identifiers = []
@@ -92,36 +92,54 @@ def parse_frame(raw):
     if set(raw) - {"arb_id", "dlc", "data", "at"}:
         raise ValueError("frame has unknown fields")
     arb_id = _integer(raw.get("arb_id"), 0, MAX_ID, "arbitration id")
-    dlc = _integer(raw.get("dlc"), 0, MAX_DLC + 1, "dlc")
+    dlc = _integer(raw.get("dlc"), 0, MAX_DLC, "dlc")
     data = raw.get("data")
     if not isinstance(data, str):
         raise ValueError("frame data are strings")
     if any(char not in _HEX for char in data):
         raise ValueError("frame data are lowercase hexadecimal")
+    if len(data) != 2 * dlc:
+        raise ValueError("frame data length must be twice the dlc")
     at = _integer(raw.get("at"), 0, 4102444800, "frame time")
     return {"arb_id": arb_id, "dlc": dlc, "data": data, "at": at}
 
 
 def match_rule(policy, frame):
-    """Pick the most specific matching rule, breaking ties by rule id."""
+    """Pick the most specific matching rule, breaking ties by rule id.
+
+    A rule matches when every mask-selected bit agrees between the frame
+    arbitration id and the rule arbitration id:
+    ``(frame_id & mask) == (rule_id & mask)``.  Among several matches the
+    rule whose mask has the most set bits wins; equal specificity is broken
+    by the lexicographically smallest rule id.  No match returns ``None``.
+    """
     if not isinstance(policy, dict) or "rules" not in policy:
         raise ValueError("policies must be compiled before matching")
+    frame_id = frame["arb_id"]
     candidates = []
     for rule in policy["rules"]:
-        if frame["arb_id"] == rule["arb_id"]:
+        mask = rule["mask"]
+        if (frame_id & mask) == (rule["arb_id"] & mask):
             candidates.append(rule)
     if not candidates:
         return None
-    return candidates[0]
+    return min(candidates, key=lambda rule: (-_bits(rule["mask"]), rule["id"]))
 
 
 def count_rate(frames, frame, window):
-    """Count frames of the same arbitration id inside the look back window."""
+    """Count frames of the same arbitration id inside the look back window.
+
+    Only frames at or before ``frame``'s timestamp and no older than
+    ``window`` seconds before it count, so the rate window is a real
+    time-based sliding look back rather than "ever seen in history".
+    """
+    anchor = frame["at"]
+    lower_bound = anchor - window
     total = 0
     for other in frames:
         if other["arb_id"] != frame["arb_id"]:
             continue
-        if other["at"] <= frame["at"]:
+        if lower_bound <= other["at"] <= anchor:
             total += 1
     return total
 
@@ -141,7 +159,7 @@ def evaluate_frames(frames, policy):
             )
             continue
         rate = count_rate(frames, frame, policy["window"])
-        if rate > rule["max_rate"] + 1:
+        if rate > rule["max_rate"]:
             verdict = "alert"
             reason = "rate"
         else:
@@ -179,8 +197,8 @@ def advance_capture(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
-        raise ValueError("captures advance one stage at a time")
+    if target != current + 1:
+        raise ValueError("captures advance exactly one stage at a time")
     state = copy.deepcopy(session)
     if stage == "normalized":
         if len(state["input_frames"]) > MAX_FRAMES:
